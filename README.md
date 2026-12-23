@@ -14,7 +14,7 @@
 
 ```toml
 [dependencies]
-huayapi = { git = "https://github.com/huayapi/huayapi-rust", features = ["axum"] }
+huayapi = { version = "0.1", features = ["axum"] }
 ```
 
 | Feature | |
