@@ -5,10 +5,14 @@
 //! It shows the rules a real wallet has to follow, not how to store money: use a database,
 //! with the transaction id under a unique key in the same transaction as the balance.
 
-use std::{collections::HashMap, env, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    sync::Mutex,
+};
 
 use huayapi::{
-    Amount, Decimal,
+    Amount, Decimal, Operation,
     callback::{
         BalanceRequest, CallbackService, StatusReply, TransactionReply, TransactionRequest,
         TransactionStatus, WalletError, WalletHandler, router,
@@ -23,6 +27,8 @@ struct State {
     balances: HashMap<String, Decimal>,
     /// Balance after each finished transaction, by transaction id.
     done: HashMap<String, Amount>,
+    /// Debits that Huay was told have failed.
+    refused: HashSet<String>,
 }
 
 impl DemoWallet {
@@ -35,6 +41,10 @@ impl DemoWallet {
         // The same transaction again: same answer, no second move.
         if let Some(balance) = state.done.get(&request.transaction_id) {
             return Ok((*balance).into());
+        }
+        // Huay was told that this one failed, so it must not happen after all.
+        if state.refused.contains(&request.transaction_id) {
+            return Err(WalletError::Rejected("TRANSACTION_REFUSED".into()));
         }
         let balance = state
             .balances
@@ -79,17 +89,20 @@ impl WalletHandler for DemoWallet {
         &self,
         request: TransactionRequest,
     ) -> Result<StatusReply, WalletError> {
-        let state = self.0.lock().unwrap();
-        // "Failed" is only right when a late debit can no longer arrive; a real wallet would
-        // record the id as refused here.
-        Ok(match state.done.get(&request.transaction_id) {
-            Some(balance) => StatusReply {
+        let mut state = self.0.lock().unwrap();
+        if let Some(balance) = state.done.get(&request.transaction_id) {
+            return Ok(StatusReply {
                 status: TransactionStatus::Succeeded,
                 balance: Some(*balance),
-                transaction_id: Some(request.transaction_id),
-            },
-            None => TransactionStatus::Unknown.into(),
-        })
+                transaction_id: None,
+            });
+        }
+        // Never carried out. Huay now drops the bet, so a debit that still arrives must not
+        // take the money. Winnings and refunds are owed either way and stay possible.
+        if request.operation == Operation::Debit {
+            state.refused.insert(request.transaction_id);
+        }
+        Ok(TransactionStatus::Failed.into())
     }
 }
 

@@ -42,7 +42,10 @@ pub mod signature;
 mod types;
 
 pub use chrono::NaiveDate;
-pub use client::{ClientBuilder, HuayClient, PublicRoundsQuery, RawResponse};
+pub use client::{
+    AdminSession, ClientBuilder, HuayClient, Login, PublicRoundsQuery, TwoFactorChallenge,
+    business_date,
+};
 pub use error::{ApiError, Error, ErrorCode, Result};
 pub use reqwest;
 pub use rust_decimal::Decimal;
@@ -56,3 +59,8 @@ pub use types::{
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
+
+/// Compiles the examples of AGENTS.md as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../AGENTS.md")]
+struct Agents;

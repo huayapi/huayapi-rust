@@ -6,13 +6,16 @@
 //!
 //! Your handler must be idempotent: the same `transactionId` gets the same answer and never
 //! moves money twice. Store the id under a unique key in the same database transaction as
-//! the balance change.
+//! the balance change. `AGENTS.md` in the repository shows how, in SQL.
+//!
+//! Answer within the `timeoutMs` of the wallet settings; later answers are lost.
 
 use std::{
     collections::HashMap,
     fmt,
     future::Future,
     sync::{Mutex, PoisonError},
+    time::Duration,
 };
 
 use reqwest::header::HeaderMap;
@@ -74,7 +77,7 @@ impl TransactionRequest {
 pub struct TransactionReply {
     /// The player's balance afterwards.
     pub balance: Amount,
-    /// Transaction id to report back; optional.
+    /// Your own reference for it, which Huay shows as `providerReference`; optional.
     pub transaction_id: Option<String>,
 }
 
@@ -93,9 +96,11 @@ impl From<Amount> for TransactionReply {
 pub enum TransactionStatus {
     /// Carried out.
     Succeeded,
-    /// Rejected, and it never will be carried out.
+    /// Rejected, or never received. After this answer to a debit, Huay drops the bet: refuse
+    /// that `transactionId` from then on, as the original request may still be on its way.
+    /// Do not refuse later credits and refunds, which the player is owed.
     Failed,
-    /// Cannot tell.
+    /// Cannot tell yet; Huay may ask again.
     Unknown,
 }
 
@@ -106,7 +111,7 @@ pub struct StatusReply {
     pub status: TransactionStatus,
     /// The player's balance; optional.
     pub balance: Option<Amount>,
-    /// Transaction id to report back; optional.
+    /// Your own reference for it, which Huay shows as `providerReference`; optional.
     pub transaction_id: Option<String>,
 }
 
@@ -127,8 +132,12 @@ pub enum WalletError {
     InsufficientFunds,
     /// A definite no, with an error code of your own. Nothing was changed.
     Rejected(String),
-    /// Something broke and the outcome is not certain. Answers HTTP 500 without details, so
-    /// that Huay does not take it for a rejection.
+    /// Something broke and the outcome is not certain.
+    ///
+    /// Huay takes any quick answer to a debit, credit or refund for a yes or a no; only a
+    /// timeout makes it ask `/transactions/status` what happened. So those are held back
+    /// until Huay gives up (see [`CallbackService::hold_unknown_for`]), and end in an
+    /// HTTP 500. `/transactions/status` answers `unknown`, `/balance` an HTTP 500 at once.
     Internal(BoxError),
 }
 
@@ -282,6 +291,7 @@ pub struct CallbackService<H, N = MemoryNonceStore> {
     secret: Secret,
     nonces: N,
     on_error: Option<ErrorHook>,
+    hold_unknown_for: Duration,
 }
 
 impl<H, N> fmt::Debug for CallbackService<H, N> {
@@ -305,7 +315,16 @@ impl<H: WalletHandler, N: NonceStore> CallbackService<H, N> {
             secret: secret.into(),
             nonces,
             on_error: None,
+            hold_unknown_for: Duration::from_secs(11),
         }
+    }
+
+    /// How long to hold back the answer to a debit, credit or refund that ended in
+    /// [`WalletError::Internal`]. It must be longer than the `timeoutMs` of the wallet
+    /// settings. The default of 11 seconds is longer than the largest one, 10 seconds.
+    pub fn hold_unknown_for(mut self, duration: Duration) -> Self {
+        self.hold_unknown_for = duration;
+        self
     }
 
     /// Called with everything that is answered with a 4xx or 5xx, for logging: the answer
@@ -339,7 +358,7 @@ impl<H: WalletHandler, N: NonceStore> CallbackService<H, N> {
                 self.report(callback, &Refused("nonce was used before"));
                 return CallbackResponse::error(401, "REPLAY");
             }
-            Err(e) => return self.internal(callback, &*e),
+            Err(e) => return self.internal(callback, &*e).await,
         }
 
         let result = match callback {
@@ -362,7 +381,7 @@ impl<H: WalletHandler, N: NonceStore> CallbackService<H, N> {
                 CallbackResponse::error(200, "INSUFFICIENT_FUNDS")
             }
             Err(WalletError::Rejected(code)) => CallbackResponse::error(200, &code),
-            Err(WalletError::Internal(e)) => self.internal(callback, &*e),
+            Err(WalletError::Internal(e)) => self.internal(callback, &*e).await,
         }
     }
 
@@ -428,13 +447,29 @@ impl<H: WalletHandler, N: NonceStore> CallbackService<H, N> {
         Err(CallbackResponse::error(400, "INVALID_REQUEST"))
     }
 
-    fn internal(
+    async fn internal(
         &self,
         callback: Callback,
-        e: &(dyn std::error::Error + 'static),
+        e: &(dyn std::error::Error + Send + Sync + 'static),
     ) -> CallbackResponse {
         self.report(callback, e);
-        CallbackResponse::error(500, "INTERNAL_ERROR")
+        match callback {
+            Callback::TransactionStatus => {
+                return CallbackResponse {
+                    status: 200,
+                    body: json!({ "ok": true, "status": TransactionStatus::Unknown }),
+                };
+            }
+            Callback::Balance => {}
+            Callback::Debit | Callback::Credit | Callback::Refund => {
+                tokio::time::sleep(self.hold_unknown_for).await;
+            }
+        }
+        // No "ok": false, which would mean that nothing was changed.
+        CallbackResponse {
+            status: 500,
+            body: json!({ "error": "INTERNAL_ERROR" }),
+        }
     }
 
     fn report(&self, callback: Callback, e: &(dyn std::error::Error + 'static)) {

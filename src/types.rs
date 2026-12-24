@@ -158,6 +158,37 @@ pub(crate) fn opt_text<'de, D: Deserializer<'de>>(
     })
 }
 
+/// Reads `1`/`0` as well as `true`/`false`; the lottery settings use both.
+pub(crate) fn flag<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(false),
+        Value::Bool(b) => Ok(b),
+        Value::Number(n) => Ok(n.as_f64() != Some(0.0)),
+        other => Err(D::Error::custom(format_args!("{other} is not a flag"))),
+    }
+}
+
+/// Writes a flag as `1` or `0`.
+pub(crate) fn as_flag<S: Serializer>(on: &bool, s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_u8((*on).into())
+}
+
+/// Writes a decimal as a JSON number, which the lottery settings expect.
+pub(crate) fn as_number<S: Serializer>(
+    value: &Decimal,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use rust_decimal::prelude::ToPrimitive;
+
+    if value.fract().is_zero()
+        && let Some(integer) = value.to_i64()
+    {
+        return s.serialize_i64(integer);
+    }
+    let float = value.to_f64().filter(|f| f.is_finite());
+    s.serialize_f64(float.ok_or_else(|| serde::ser::Error::custom("number out of range"))?)
+}
+
 /// Declares a string enum that keeps values this version does not know in `Other`.
 macro_rules! open_enum {
     ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $text:literal,)+ }) => {
@@ -275,16 +306,22 @@ open_enum! {
         Normal = "normal",
         /// Lottery set (หวยชุด): `/v1/sets`.
         Set = "set",
+        /// Yeekee (ยี่กี); only seen in the lottery settings.
+        Yeekee = "yeekee",
     }
 }
 
 open_enum! {
-    /// Status of a ticket. The reference names only these two; others arrive as `Other`.
+    /// Status of a ticket.
     TicketStatus {
+        /// Bought, waiting for the result.
+        Accepted = "accepted",
         /// The result is out and winnings are paid.
         Settled = "settled",
         /// Cancelled and refunded.
         Cancelled = "cancelled",
+        /// The round was voided.
+        Void = "void",
     }
 }
 

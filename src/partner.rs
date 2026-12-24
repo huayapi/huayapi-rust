@@ -136,14 +136,32 @@ pub struct WalletSettings {
     pub secret_configured: Option<bool>,
 }
 
+/// Outcome of [`Partner::update_wallet`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletUpdated {
+    /// True when saved.
+    pub updated: bool,
+    /// Whether the wallet is on. Without a callback URL it is always off.
+    pub active: bool,
+    /// Whether a callback URL is still missing.
+    pub callback_pending: Option<bool>,
+    /// Your own player UI, which `loginUrl` points to.
+    pub player_base_url: Option<String>,
+    /// Origins allowed by CORS.
+    pub allowed_origins: Option<Vec<String>>,
+    /// Whether a secret has been set.
+    pub secret_configured: Option<bool>,
+}
+
 /// Changes to the wallet settings; `None` fields are left out of the request.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WalletUpdate {
-    /// Base URL of the wallet callbacks.
+    /// Base URL of the wallet callbacks, HTTPS. An empty one turns the wallet off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callback_url: Option<String>,
-    /// New secret; `None` keeps the current one. This [`Partner`] keeps signing with the old
+    /// New secret of 32–128 characters; `None` keeps the current one. This [`Partner`] keeps signing with the old
     /// secret, so make a new one after changing it.
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -153,7 +171,7 @@ pub struct WalletUpdate {
     /// Currency code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub currency: Option<String>,
-    /// How long Huay waits for a callback.
+    /// How long Huay waits for a callback, 250–10000.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Turns the wallet on or off.
@@ -162,7 +180,7 @@ pub struct WalletUpdate {
     /// Your own player UI, which `loginUrl` points to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub player_base_url: Option<String>,
-    /// Origins allowed by CORS.
+    /// Origins allowed by CORS, up to 20.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_origins: Option<Vec<String>>,
 }
@@ -190,9 +208,14 @@ pub struct WalletTransactionsQuery {
     /// `next` of the previous page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
-    /// Page size.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Page size, 1–100; 50 by default. Always sent, because Huay may check the signature
+    /// against the body with its defaults filled in.
+    #[serde(serialize_with = "or_default_limit")]
     pub limit: Option<u32>,
+}
+
+fn or_default_limit<S: Serializer>(limit: &Option<u32>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u32(limit.unwrap_or(50))
 }
 
 /// A wallet transaction and how its callback went.
@@ -522,7 +545,7 @@ impl Partner {
         Ok(())
     }
 
-    /// `POST /members/{externalUserId}/password`: at least 12 characters. Ends the player's
+    /// `POST /members/{externalUserId}/password`: 12–128 characters. Ends the player's
     /// sessions.
     pub async fn set_member_password(&self, external_user_id: &str, password: &str) -> Result<()> {
         let body = json!({ "password": password });
@@ -568,8 +591,8 @@ impl Partner {
             .await
     }
 
-    /// `PUT /wallet`. The reference does not describe the answer, so it is plain JSON.
-    pub async fn update_wallet(&self, update: &WalletUpdate) -> Result<Value> {
+    /// `PUT /wallet`
+    pub async fn update_wallet(&self, update: &WalletUpdate) -> Result<WalletUpdated> {
         let body = Some(to_value(update)?);
         self.call(Method::PUT, &["wallet"], Query::new(), body)
             .await

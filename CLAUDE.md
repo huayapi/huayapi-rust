@@ -1,5 +1,7 @@
 # huayapi
 
+กฎการใช้ API และเหตุผลของการออกแบบอยู่ใน [AGENTS.md](AGENTS.md) ถ้าแก้พฤติกรรมหรือ API สาธารณะ ให้แก้ `AGENTS.md`, `README.md` และเทสต์ให้ตรงกันในงานเดียวกัน
+
 ## เวอร์ชัน
 
 ทุกงานที่แก้ไขไฟล์ใน repo นี้ และทุกครั้งที่ build เพื่อปล่อยใช้งาน (`cargo build --release`, `cargo package`, `cargo publish`) ต้องปรับ `version` ใน `Cargo.toml` ให้เหมาะกับสิ่งที่เปลี่ยน

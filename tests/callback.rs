@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use huayapi::{
@@ -132,9 +132,36 @@ async fn rejections_are_answers_but_failures_are_not() {
         debit("banned").await,
         ok(json!({"ok": false, "error": "PLAYER_BANNED"}))
     );
-    let broken = debit("broken").await;
-    assert_eq!(broken.status, 500);
-    assert!(!broken.body.to_string().contains("hunter2"));
+}
+
+/// Huay asks what happened only after a timeout, so an uncertain outcome must neither be
+/// answered quickly nor look like a rejection.
+#[tokio::test]
+async fn uncertain_outcomes_are_held_back() {
+    let hold = Duration::from_millis(200);
+    let service = CallbackService::new(SECRET, Wallet::default()).hold_unknown_for(hold);
+    for (callback, operation) in [
+        (Callback::Debit, "debit"),
+        (Callback::Credit, "credit"),
+        (Callback::Refund, "refund"),
+    ] {
+        let body = transaction("broken", operation);
+        let start = Instant::now();
+        let response = service
+            .handle(callback, &signed(&body), body.to_string().as_bytes())
+            .await;
+        assert!(start.elapsed() >= hold);
+        assert_eq!(response.status, 500);
+        assert_eq!(response.body, json!({"error": "INTERNAL_ERROR"}));
+    }
+
+    // These two have an answer of their own and need not wait.
+    let start = Instant::now();
+    let status = call(Callback::TransactionStatus, transaction("broken", "debit")).await;
+    assert_eq!(status, ok(json!({"ok": true, "status": "unknown"})));
+    let balance = json!({"externalUserId": "broken", "currency": "THB"});
+    assert_eq!(call(Callback::Balance, balance).await.status, 500);
+    assert!(start.elapsed() < Duration::from_secs(5));
 }
 
 #[tokio::test]
@@ -213,7 +240,8 @@ async fn a_failing_nonce_store_stops_the_request() {
         }
     }
     let wallet = Wallet::default();
-    let service = CallbackService::with_nonce_store(SECRET, wallet.clone(), Down);
+    let service = CallbackService::with_nonce_store(SECRET, wallet.clone(), Down)
+        .hold_unknown_for(Duration::ZERO);
     let body = transaction("u1", "debit");
     let response = service
         .handle(Callback::Debit, &signed(&body), body.to_string().as_bytes())

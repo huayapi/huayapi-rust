@@ -64,7 +64,7 @@ pub struct Market {
     pub title: String,
     /// Ordinary lottery or set.
     pub kind: MarketKind,
-    /// Settings; not described by the reference.
+    /// Settings such as `category`, `imageUrl` and `cancel`.
     pub config: Option<Value>,
 }
 
@@ -118,7 +118,7 @@ pub struct Round {
     pub status: String,
     /// Winning numbers once drawn.
     pub result: Option<LotteryResult>,
-    /// Settings; not described by the reference.
+    /// Rules such as `cancel` and, for sets, `setRewards`.
     pub config: Option<Value>,
     /// The bet types this round takes.
     #[serde(default)]
@@ -245,12 +245,12 @@ pub struct PlaceBetRequest {
     pub lines: Vec<BetLine>,
     /// From the quote.
     pub quote_hash: String,
-    /// The player's note.
+    /// The player's note, up to 200 characters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remark: Option<String>,
-    /// Not described by the reference.
+    /// Id of a bet template.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub template: Option<Value>,
+    pub template: Option<String>,
 }
 
 /// A ticket that was bought.
@@ -353,6 +353,11 @@ pub struct TicketLine {
     pub rate: Option<Decimal>,
     /// Number of units, for sets.
     pub units: Option<u64>,
+    /// Whether it won. The reference mentions it only in sample code, so it may be missing;
+    /// [`crate::partner::Partner::record_by_ticket`] always has it.
+    pub won: Option<bool>,
+    /// Winnings; may be missing like `won`.
+    pub payout: Option<Amount>,
 }
 
 /// A cancelled ticket.
@@ -360,7 +365,7 @@ pub struct TicketLine {
 pub struct CancelledTicket {
     /// Ticket id.
     pub id: String,
-    /// `Cancelled`.
+    /// [`TicketStatus::Cancelled`].
     pub status: TicketStatus,
     /// The player's balance afterwards.
     pub balance: Amount,

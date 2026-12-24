@@ -4,9 +4,8 @@
 use std::time::Duration;
 
 use huayapi::{
-    Amount, BetCode, Decimal, Error, ErrorCode, HuayClient, MarketKind, NaiveDate, Operation,
-    PublicRoundsQuery, Secret, TicketStatus, Value, WalletMode, WalletTransactionState,
-    admin::Admin,
+    Amount, BetCode, Decimal, Error, ErrorCode, HuayClient, Login, MarketKind, NaiveDate,
+    Operation, PublicRoundsQuery, Secret, TicketStatus, Value, WalletMode, WalletTransactionState,
     json,
     member::{BetLine, IdempotencyKey, Member, QuoteRequest, SetLine, TicketsQuery},
     partner::{
@@ -42,10 +41,6 @@ impl Api {
 
     fn member(&self) -> Member {
         self.client.member("player-token")
-    }
-
-    fn admin(&self) -> Admin {
-        self.client.admin("admin-token")
     }
 
     /// The only request received.
@@ -246,14 +241,22 @@ async fn wallet() {
 
 #[tokio::test]
 async fn update_wallet() {
-    let api = api(200, json!({"ok": true})).await;
+    let answer = json!({
+        "updated": true, "active": true, "callbackPending": false, "playerBaseUrl": null,
+        "allowedOrigins": ["https://play.example"], "secretConfigured": true
+    });
+    let api = api(200, answer).await;
     let update = WalletUpdate {
         secret: Some("new-secret".into()),
         active: Some(true),
         ..Default::default()
     };
     assert!(!format!("{update:?}").contains("new-secret"));
-    api.partner().update_wallet(&update).await.unwrap();
+    let updated = api.partner().update_wallet(&update).await.unwrap();
+    assert_eq!(
+        (updated.updated, updated.callback_pending),
+        (true, Some(false))
+    );
     api.signed(
         "PUT /v1/partners/p1/wallet",
         json!({"secret": "new-secret", "active": true}),
@@ -288,7 +291,7 @@ async fn wallet_transactions() {
     assert_eq!(item.created_at.as_deref(), Some("1767225600"));
     api.signed(
         "POST /v1/partners/p1/wallet-transactions",
-        json!({"state": "unknown", "from": "2026-12-01", "to": "2026-12-23"}),
+        json!({"state": "unknown", "from": "2026-12-01", "to": "2026-12-23", "limit": 50}),
     )
     .await;
 }
@@ -403,7 +406,7 @@ async fn records() {
     let mut query = RecordsQuery::new("u1", day("2026-12-01"), day("2026-12-02"));
     query.limit = Some(100);
     let page = api.partner().records(&query).await.unwrap();
-    assert_eq!(page.items[0].status, TicketStatus::Other("accepted".into()));
+    assert_eq!(page.items[0].status, TicketStatus::Accepted);
     assert_eq!(page.items[0].lines[0].won, None);
     api.signed(
         "POST /v1/partners/p1/records",
@@ -441,15 +444,29 @@ async fn auth() {
         .unsigned("POST /v1/auth/token", json!({"refreshToken": "jwt-r"}))
         .await;
 
-    let login = api(200, json!({"accessToken": "jwt-c"})).await;
+    let login = api(
+        200,
+        json!({"accessToken": "jwt-c", "refreshToken": "jwt-d", "expiresIn": 900, "replacedSessions": 0}),
+    )
+    .await;
+    let done = login.client.admin_login("boss", "pass").await.unwrap();
+    assert!(matches!(&done, Login::Done(s) if s.access_token.expose() == "jwt-c"));
+    assert!(!format!("{done:?}").contains("jwt-"));
     login
-        .client
-        .admin_login(&json!({"username": "x"}))
-        .await
-        .unwrap();
-    login
-        .unsigned("POST /v1/auth/login", json!({"username": "x"}))
+        .unsigned(
+            "POST /v1/auth/login",
+            json!({"tenantId": "t1", "username": "boss", "password": "pass"}),
+        )
         .await;
+
+    let challenge = api(200, json!({"requires2fa": true, "challengeId": "c1"})).await;
+    let waiting = challenge.client.admin_login("boss", "pass").await.unwrap();
+    assert!(matches!(waiting, Login::TwoFactor(c) if c.challenge_id.as_deref() == Some("c1")));
+
+    let second = api(200, json!({"accessToken": "jwt-e"})).await;
+    let body = json!({"challengeId": "c1", "code": "000000"});
+    second.client.admin_login_2fa(&body).await.unwrap();
+    second.unsigned("POST /v1/auth/login/2fa", body).await;
 }
 
 fn round_json() -> Value {
@@ -682,83 +699,14 @@ async fn me() {
     api.bearer("player-token", "GET /v1/me", Value::Null).await;
 }
 
-// ---- admin ----
-
-#[tokio::test]
-async fn admin_endpoints() {
-    macro_rules! check {
-        ($line:literal, $body:expr, |$admin:ident| $call:expr) => {{
-            let api = api(200, json!({"items": []})).await;
-            let $admin = api.admin();
-            assert_eq!($call.await.unwrap(), json!({"items": []}));
-            let (method, path) = $line.split_once(' ').unwrap();
-            let line = format!("{method} /v1/admin/backoffice/huay{path}");
-            api.bearer("admin-token", &line, $body.clone()).await;
-        }};
-    }
-    let body = json!({"a": 1});
-    let none = Value::Null;
-
-    check!("GET /default-rate", none, |a| a.default_rate(&[]));
-    check!("POST /default-rate", body, |a| a.save_default_rate(&body));
-    check!("GET /step-rate?level=1", none, |a| a
-        .step_rate(&[("level", "1")]));
-    check!("POST /step-rate", body, |a| a.save_step_rate(&body));
-    check!("GET /set-rate", none, |a| a.set_rate(&[]));
-    check!("POST /set-rate", body, |a| a.save_set_rate(&body));
-    check!("GET /game-list", none, |a| a.game_list(&[]));
-    check!("GET /set-number/7", none, |a| a.limited_numbers("7", &[]));
-    check!("POST /set-number/7", body, |a| a
-        .save_limited_numbers("7", &body));
-    check!("GET /smlot-pull", none, |a| a.smlot_pull(&[]));
-    check!("PUT /smlot-pull", body, |a| a.save_smlot_pull(&body));
-    check!("GET /check-number/7?view=all", none, |a| a
-        .check_number("7", Some("all")));
-    check!("GET /check-number/7", none, |a| a.check_number("7", None));
-    check!("GET /announce", none, |a| a.announcements(&[]));
-    check!("POST /announce", body, |a| a.create_announcement(&body));
-    check!("GET /announce/7", none, |a| a.announcement("7"));
-    check!("PUT /announce/7", body, |a| a
-        .update_announcement("7", &body));
-    check!("DELETE /announce/7", none, |a| a.delete_announcement("7"));
-    check!("GET /game-rules", none, |a| a.game_rules(&[]));
-    check!("POST /game-rules", body, |a| a.create_game_rule(&body));
-    check!("PUT /game-rules", body, |a| a.update_game_rule(&body));
-    check!("DELETE /game-rules?id=7", none, |a| a
-        .delete_game_rule(&[("id", "7")], None));
-    check!("DELETE /game-rules", body, |a| a
-        .delete_game_rule(&[], Some(&body)));
-    check!("GET /games", none, |a| a.games(&[]));
-    check!("PUT /games", body, |a| a.save_games(&body));
-    check!("GET /game-types", none, |a| a.game_types(&[]));
-    check!("PUT /game-types", body, |a| a.save_game_types(&body));
-}
-
-#[tokio::test]
-async fn exports_come_as_they_are() {
-    let server = MockServer::start().await;
-    Mock::given(any())
-        .respond_with(ResponseTemplate::new(200).set_body_raw("เลข,ยอด\n", "text/csv"))
-        .mount(&server)
-        .await;
-    let client = HuayClient::new(server.uri(), "t1").unwrap();
-    let file = client
-        .admin("x")
-        .export_check_number(&json!({}))
-        .await
-        .unwrap();
-    assert_eq!(file.content_type.as_deref(), Some("text/csv"));
-    assert_eq!(file.body, "เลข,ยอด\n".as_bytes());
-    assert!(matches!(file.json::<Value>(), Err(Error::Decode { .. })));
-}
-
 // ---- failures ----
 
 #[tokio::test]
 async fn api_errors_carry_their_code() {
-    let rejected = api(409, json!({"error": "PRICE_CHANGED"})).await;
+    let rejected = api(409, json!({"error": "PRICE_CHANGED", "requestId": "req-1"})).await;
     let error = rejected.member().me().await.unwrap_err();
     assert_eq!(error.code(), Some(&ErrorCode::PriceChanged));
+    assert!(matches!(&error, Error::Api(e) if e.request_id.as_deref() == Some("req-1")));
     assert!(!error.outcome_unknown());
 
     let broken = api(502, json!({})).await;

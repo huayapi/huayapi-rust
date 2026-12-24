@@ -14,7 +14,7 @@ use crate::{
         HEADER_NONCE, HEADER_SIGNATURE, HEADER_TENANT, HEADER_TIMESTAMP, canonical_json, sign,
         unix_now,
     },
-    types::{Page, Secret},
+    types::{Page, Secret, flag, opt_text},
 };
 
 /// Connection to one Huay tenant. Cheap to clone; clones share the connection pool.
@@ -75,22 +75,15 @@ impl ClientBuilder {
     }
 }
 
-/// An answer that is not necessarily JSON, such as an exported file.
-#[derive(Debug, Clone)]
-pub struct RawResponse {
-    /// HTTP status, always a success.
-    pub status: StatusCode,
-    /// The `content-type` header.
-    pub content_type: Option<String>,
-    /// The `content-disposition` header, which can name a file.
-    pub content_disposition: Option<String>,
-    /// The body.
-    pub body: Vec<u8>,
+/// A successful answer.
+pub(crate) struct RawResponse {
+    pub(crate) status: StatusCode,
+    pub(crate) body: Vec<u8>,
 }
 
 impl RawResponse {
     /// Parses the body as JSON; an empty body reads as `null`.
-    pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
+    pub(crate) fn json<T: DeserializeOwned>(&self) -> Result<T> {
         let body: &[u8] = if self.body.is_empty() {
             b"null"
         } else {
@@ -129,6 +122,55 @@ impl From<&[(&str, &str)]> for Query {
     fn from(pairs: &[(&str, &str)]) -> Self {
         pairs.iter().fold(Self::new(), |q, (k, v)| q.with(k, v))
     }
+}
+
+/// Outcome of [`HuayClient::admin_login`].
+#[derive(Debug, Clone)]
+pub enum Login {
+    /// Signed in.
+    Done(AdminSession),
+    /// The account has two-factor authentication: go on with
+    /// [`HuayClient::admin_login_2fa`].
+    TwoFactor(TwoFactorChallenge),
+}
+
+/// Tokens of an admin or assistant.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminSession {
+    /// Bearer token for [`HuayClient::admin`].
+    pub access_token: Secret,
+    /// For [`HuayClient::refresh_token`].
+    pub refresh_token: Secret,
+    /// Seconds until the access token expires, usually 900.
+    pub expires_in: u64,
+    /// How many older sessions this login ended.
+    pub replaced_sessions: Option<u64>,
+}
+
+/// A login that waits for the second factor.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoFactorChallenge {
+    #[serde(default, rename = "requires2fa", deserialize_with = "flag")]
+    requires2fa: bool,
+    /// Names the login to finish.
+    #[serde(default, deserialize_with = "opt_text")]
+    pub challenge_id: Option<String>,
+}
+
+/// The business date Huay is in at a moment, for [`PublicRoundsQuery`] and
+/// [`HuayClient::latest_result`].
+///
+/// The day changes at 06:00 Bangkok time, not at midnight, as in the API Explorer's sample
+/// code.
+pub fn business_date(at: std::time::SystemTime) -> NaiveDate {
+    let seconds = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // 06:00 in Bangkok is 23:00 UTC of the day before.
+    let days = (seconds + 3600) / 86_400;
+    NaiveDate::default() + chrono::Days::new(days)
 }
 
 /// Filter of [`HuayClient::public_rounds`].
@@ -203,20 +245,34 @@ impl HuayClient {
             .await
     }
 
-    /// `POST /v1/auth/token`: renews a player's access token.
+    /// `POST /v1/auth/token`: renews the access token of a player, admin or assistant.
     pub async fn refresh_token(&self, refresh_token: &str) -> Result<TokenPair> {
         let url = self.url(&["v1", "auth", "token"], Query::new())?;
         let body = json!({ "refreshToken": refresh_token });
         self.fetch(json_body(self.http.post(url), &body)?).await
     }
 
-    /// `POST /v1/auth/login`: signs an admin or assistant in.
-    ///
-    /// The reference does not describe the fields, so both sides are plain JSON.
-    pub async fn admin_login(&self, credentials: &impl Serialize) -> Result<Value> {
+    /// `POST /v1/auth/login`: signs an admin or assistant in, for [`Self::admin`].
+    pub async fn admin_login(&self, username: &str, password: &str) -> Result<Login> {
         let url = self.url(&["v1", "auth", "login"], Query::new())?;
-        self.fetch(json_body(self.http.post(url), credentials)?)
-            .await
+        let body = json!({ "tenantId": &*self.tenant, "username": username, "password": password });
+        let raw = self
+            .fetch_raw(json_body(self.http.post(url), &body)?)
+            .await?;
+        let challenge: TwoFactorChallenge = raw.json()?;
+        if challenge.requires2fa {
+            return Ok(Login::TwoFactor(challenge));
+        }
+        raw.json().map(Login::Done)
+    }
+
+    /// `POST /v1/auth/login/2fa`: finishes a login that answered [`Login::TwoFactor`].
+    ///
+    /// The reference names this endpoint without its fields, so the body is plain JSON; it
+    /// will need the challenge id and the code.
+    pub async fn admin_login_2fa(&self, body: &impl Serialize) -> Result<TokenPair> {
+        let url = self.url(&["v1", "auth", "login", "2fa"], Query::new())?;
+        self.fetch(json_body(self.http.post(url), body)?).await
     }
 
     /// `GET /v1/public/{tenant}/rounds`: rounds of a date, without signing in.
@@ -230,7 +286,8 @@ impl HuayClient {
         self.fetch(self.http.get(url)).await
     }
 
-    /// `GET /v1/public/{tenant}/results/latest`: the latest result of a market before a date.
+    /// `GET /v1/public/{tenant}/results/latest`: the latest result of a market on or before a
+    /// business date.
     pub async fn latest_result(
         &self,
         market_id: &str,
@@ -309,22 +366,11 @@ impl HuayClient {
     pub(crate) async fn fetch_raw(&self, request: RequestBuilder) -> Result<RawResponse> {
         let response = request.send().await?;
         let status = response.status();
-        let text_header = |name| {
-            let value = response.headers().get(name)?;
-            Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
-        };
-        let content_type = text_header(header::CONTENT_TYPE);
-        let content_disposition = text_header(header::CONTENT_DISPOSITION);
         let body = response.bytes().await?.to_vec();
         if !status.is_success() {
             return Err(Error::Api(Box::new(ApiError::from_body(status, &body))));
         }
-        Ok(RawResponse {
-            status,
-            content_type,
-            content_disposition,
-            body,
-        })
+        Ok(RawResponse { status, body })
     }
 }
 
@@ -366,6 +412,15 @@ mod tests {
             let url = client("https://x.test").url(&["members", segment], Query::new());
             assert!(matches!(url, Err(Error::Invalid(_))));
         }
+    }
+
+    #[test]
+    fn business_days_start_at_six_in_bangkok() {
+        let at = |s| std::time::UNIX_EPOCH + Duration::from_secs(s);
+        // 2026-12-23T23:00:00Z is 06:00 on the 24th in Bangkok.
+        let six = 1_798_066_800;
+        assert_eq!(business_date(at(six - 1)).to_string(), "2026-12-23");
+        assert_eq!(business_date(at(six)).to_string(), "2026-12-24");
     }
 
     #[test]

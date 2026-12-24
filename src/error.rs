@@ -40,6 +40,8 @@ pub struct ApiError {
     pub code: ErrorCode,
     /// Human-readable message, when there is one.
     pub message: Option<String>,
+    /// Id of the request at Huay, to quote when asking for support.
+    pub request_id: Option<String>,
     /// The whole body: JSON, or a JSON string holding the text when it was not JSON.
     pub body: Value,
 }
@@ -73,8 +75,8 @@ impl From<reqwest::Error> for Error {
 }
 
 impl ApiError {
-    /// Reads an error body. The reference lists codes but not the shape around them, so the
-    /// usual places are tried: `code`, `error`, `error.code`, and for the text `message`.
+    /// Reads an error body. The API sends `{"error": CODE, "requestId": …}`; other usual
+    /// places are tried too, as answers of a proxy or the lottery settings differ.
     pub(crate) fn from_body(status: StatusCode, bytes: &[u8]) -> Self {
         let body: Value = serde_json::from_slice(bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()));
@@ -98,6 +100,7 @@ impl ApiError {
             status,
             code: ErrorCode::from(code),
             message: message.filter(|m| *m != code).map(str::to_owned),
+            request_id: text("/requestId").map(str::to_owned),
             body,
         }
     }
@@ -112,6 +115,12 @@ open_enum! {
         PartnerNotFound = "PARTNER_NOT_FOUND",
         /// The currency differs from the wallet settings.
         CurrencyMismatch = "CURRENCY_MISMATCH",
+        /// The nonce is missing or malformed.
+        PartnerNonceRequired = "PARTNER_NONCE_REQUIRED",
+        /// The timestamp is more than 300 seconds off; check the clock.
+        PartnerSignatureExpired = "PARTNER_SIGNATURE_EXPIRED",
+        /// The signature does not match; check the secret.
+        PartnerSignatureInvalid = "PARTNER_SIGNATURE_INVALID",
         /// The nonce was used before.
         PartnerReplay = "PARTNER_REPLAY",
         /// The launch token is wrong, used or expired.
@@ -120,6 +129,18 @@ open_enum! {
         AccountUnavailable = "ACCOUNT_UNAVAILABLE",
         /// The partner's wallet callback gave no clear answer.
         PartnerWalletUnknown = "PARTNER_WALLET_UNKNOWN",
+        /// The partner's wallet callback answered something that is not valid.
+        PartnerWalletInvalidResponse = "PARTNER_WALLET_INVALID_RESPONSE",
+        /// The callback URL is not HTTPS.
+        PartnerCallbackHttpsRequired = "PARTNER_CALLBACK_HTTPS_REQUIRED",
+        /// The wallet has no secret yet and none was sent.
+        PartnerSecretRequired = "PARTNER_SECRET_REQUIRED",
+        /// The session is not one of this member's.
+        SessionNotFound = "SESSION_NOT_FOUND",
+        /// Wrong username or password.
+        InvalidCredentials = "INVALID_CREDENTIALS",
+        /// The login needs a second factor.
+        TwoFactorRequired = "TWO_FACTOR_REQUIRED",
         /// No such member under this partner.
         MemberNotFound = "MEMBER_NOT_FOUND",
         /// Missing permission.
@@ -183,6 +204,7 @@ mod tests {
         for body in [
             r#"{"code":"ROUND_CLOSED"}"#,
             r#"{"error":"ROUND_CLOSED"}"#,
+            r#"{"error":"ROUND_CLOSED","requestId":"req-1"}"#,
             r#"{"error":{"code":"ROUND_CLOSED","message":"closed"}}"#,
             r#"{"statusCode":400,"error":"Bad Request","message":"ROUND_CLOSED"}"#,
         ] {
